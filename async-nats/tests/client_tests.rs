@@ -1392,6 +1392,132 @@ mod client {
     }
 
     #[tokio::test]
+    async fn publish_batch() {
+        use async_nats::message::OutboundMessage;
+
+        let server = nats_server::run_basic_server();
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+        let mut sub = client.subscribe("batch.>").await.unwrap();
+
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Key", "Value");
+        let messages = (0..100)
+            .map(|i| OutboundMessage {
+                subject: format!("batch.{i}").into(),
+                reply: (i % 3 == 0).then(|| "reply".into()),
+                payload: format!("{i}").into(),
+                headers: (i % 2 == 0).then(|| headers.clone()),
+            })
+            .collect();
+        client.publish_batch(messages).await.unwrap();
+        // An empty batch is accepted and sends nothing.
+        client.publish_batch(Vec::new()).await.unwrap();
+        client.flush().await.unwrap();
+
+        // Delivered in order, each with its own reply subject and headers.
+        for i in 0..100 {
+            let msg = tokio::time::timeout(Duration::from_secs(5), sub.next())
+                .await
+                .expect("batch message not delivered")
+                .expect("subscription closed");
+            assert_eq!(msg.subject.as_str(), format!("batch.{i}"));
+            assert_eq!(msg.payload, Bytes::from(format!("{i}")));
+            assert_eq!(
+                msg.reply.as_ref().map(|r| r.as_str()),
+                (i % 3 == 0).then_some("reply")
+            );
+            assert_eq!(
+                msg.headers
+                    .as_ref()
+                    .and_then(|h| h.get("Key"))
+                    .map(|v| v.as_str()),
+                (i % 2 == 0).then_some("Value")
+            );
+        }
+    }
+
+    // One invalid message rejects the whole batch: nothing of it is sent.
+    #[tokio::test]
+    async fn publish_batch_is_all_or_nothing() {
+        use async_nats::message::OutboundMessage;
+
+        let server = nats_server::run_server("tests/configs/max_payload.conf");
+        let client = async_nats::connect(server.client_url()).await.unwrap();
+        let max = client.max_payload();
+        let mut sub = client.subscribe("batch").await.unwrap();
+
+        let ok = || OutboundMessage {
+            subject: "batch".into(),
+            reply: None,
+            payload: "ok".into(),
+            headers: None,
+        };
+
+        let err = client
+            .publish_batch(vec![
+                ok(),
+                OutboundMessage {
+                    payload: vec![0u8; max + 1].into(),
+                    ..ok()
+                },
+                ok(),
+            ])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), async_nats::PublishErrorKind::MaxPayloadExceeded);
+
+        // Headers count toward the limit, as for publish_with_headers.
+        let mut headers = async_nats::HeaderMap::new();
+        headers.insert("Key", "Value");
+        let err = client
+            .publish_batch(vec![
+                ok(),
+                OutboundMessage {
+                    payload: vec![0u8; max].into(),
+                    headers: Some(headers),
+                    ..ok()
+                },
+            ])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), async_nats::PublishErrorKind::MaxPayloadExceeded);
+
+        let err = client
+            .publish_batch(vec![
+                ok(),
+                OutboundMessage {
+                    subject: "bad subject".into(),
+                    ..ok()
+                },
+            ])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), async_nats::PublishErrorKind::InvalidSubject);
+
+        let err = client
+            .publish_batch(vec![
+                ok(),
+                OutboundMessage {
+                    reply: Some("bad reply".into()),
+                    ..ok()
+                },
+            ])
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), async_nats::PublishErrorKind::InvalidSubject);
+
+        // None of the rejected batches reached the server: the first message
+        // received is the fence.
+        client.publish("batch", "fence".into()).await.unwrap();
+        client.flush().await.unwrap();
+        let next = tokio::time::timeout(Duration::from_secs(5), sub.next())
+            .await
+            .expect("expected the fence message")
+            .expect("subscription closed");
+        assert_eq!(next.payload, Bytes::from("fence"));
+    }
+
+    #[tokio::test]
     async fn sink_payload_size() {
         use async_nats::message::OutboundMessage;
         use futures_util::SinkExt;
