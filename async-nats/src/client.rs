@@ -469,6 +469,55 @@ impl Client {
         Ok(())
     }
 
+    /// Publish several messages, in order, with one command to the connection
+    /// task: one channel send and one wake-up for all of them instead of one
+    /// per message. Each message is checked like [`Client::publish`] would
+    /// (subject and reply subject, payload size including headers), all
+    /// before any is sent: on an error, none of them is sent.
+    ///
+    /// The batch takes one slot of the client's command channel, so with a
+    /// slow server up to `capacity` batches (not messages) can be queued.
+    ///
+    /// # Examples
+    /// ```no_run
+    /// # #[tokio::main]
+    /// # async fn main() -> Result<(), async_nats::Error> {
+    /// use async_nats::message::OutboundMessage;
+    /// let client = async_nats::connect("demo.nats.io").await?;
+    /// let messages = (0..16)
+    ///     .map(|i| OutboundMessage {
+    ///         subject: "events.data".into(),
+    ///         reply: None,
+    ///         payload: format!("message {i}").into(),
+    ///         headers: None,
+    ///     })
+    ///     .collect();
+    /// client.publish_batch(messages).await?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn publish_batch(&self, messages: Vec<OutboundMessage>) -> Result<(), PublishError> {
+        for msg in &messages {
+            let invalid = |s: &crate::subject::Subject| {
+                s.is_empty()
+                    || (!self.skip_subject_validation && !crate::is_valid_publish_subject(s))
+            };
+            if invalid(&msg.subject) || msg.reply.as_ref().is_some_and(invalid) {
+                return Err(PublishError::with_source(
+                    PublishErrorKind::InvalidSubject,
+                    crate::subject::SubjectError::InvalidFormat,
+                ));
+            }
+            self.check_payload_size(msg.headers.as_ref(), msg.payload.len())
+                .map_err(max_payload_error)?;
+        }
+        if messages.is_empty() {
+            return Ok(());
+        }
+        self.sender.send(Command::PublishBatch(messages)).await?;
+        Ok(())
+    }
+
     /// Publish a [Message] with headers to a given subject.
     ///
     /// # Examples

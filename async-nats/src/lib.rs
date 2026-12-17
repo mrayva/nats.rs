@@ -385,6 +385,9 @@ pub type PublishMessage = crate::message::OutboundMessage;
 #[derive(Debug)]
 pub(crate) enum Command {
     Publish(OutboundMessage),
+    /// Several publishes, written in order: one channel slot (and one wake-up
+    /// of the connection task) for all of them.
+    PublishBatch(Vec<OutboundMessage>),
     Request {
         subject: Subject,
         payload: Bytes,
@@ -962,6 +965,12 @@ impl ConnectionHandler {
                     respond,
                     headers,
                 });
+            }
+
+            Command::PublishBatch(messages) => {
+                for message in messages {
+                    self.handle_command(Command::Publish(message));
+                }
             }
 
             Command::Reconnect => {
